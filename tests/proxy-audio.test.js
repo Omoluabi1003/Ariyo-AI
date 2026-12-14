@@ -1,3 +1,10 @@
+// The SSRF guard resolves hostnames before fetching; keep tests offline.
+jest.mock('node:dns', () => ({
+  promises: {
+    lookup: jest.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+  },
+}));
+
 const handler = require('../api/proxy-audio.js');
 
 describe('proxy-audio handler', () => {

@@ -1,62 +1,27 @@
 const { Readable } = require('node:stream');
+const { AUDIO_ALLOW_SUFFIXES, clientIp, fetchGuarded, pipeWithCap, rateLimited } = require('./_ssrf-guard');
 
-const ALLOW = [
-  /\.suno\.(?:ai|com)$/i,
-  /cdn\d*\.suno\.(?:ai|com)$/i,
-  /raw\.githubusercontent\.com$/i,
-  /githubusercontent\.com$/i,
-  /github\.io$/i,
-  /cloudfront\.net$/i,
-  /anchor\.fm$/i,
-  /agidigbostream\.com\.ng$/i,
-  /asurahosting\.com$/i,
-  /instainternet\.com$/i,
-  /mixlr\.com$/i,
-  /fastcast4u\.com$/i,
-  /wnyc\.org$/i,
-  /webgateready\.com$/i,
-  /alonhosting\.com$/i,
-  /infomaniak\.ch$/i,
-  /radioca\.st$/i,
-  /servoserver\.com\.ng$/i,
-  /radionigeria\.gov\.ng$/i,
-  /ubc\.go\.ug$/i,
-  /listen2myradio\.com$/i,
-  /hearthis\.at$/i,
-  /rcast\.net$/i,
-  /gotright\.net$/i,
-  /ifastekpanel\.com$/i,
-  /radiorelax\.ua$/i,
-  /ihrhls\.com$/i,
-  /bbcmedia\.co\.uk$/i,
-  /streaming\.faajifmradio\.com$/i,
-  /myradiostream\.com$/i,
-  /musicradio\.com$/i,
-  /tunein\.cdnstream1\.com$/i,
-  /getaj\.net$/i,
-  /rte\.ie$/i,
-  /virginradio\.co\.uk$/i,
-  /talksport\.com$/i,
-  /galcom\.org$/i,
-  /streamguys1\.com$/i,
-  /streamtheworld\.com$/i,
-  /radio\.co$/i,
-  /zeno\.fm$/i,
-  /akamaized\.net$/i,
-  /mystreaming\.net$/i,
-  /securenetsystems\.net$/i,
-];
+// Host allowlist (dot-boundary suffix match) plus, on every hop
+// (initial URL + each redirect), protocol and public-IP validation —
+// see ./_ssrf-guard.js. Previously the allowlist regexes had no dot
+// boundary (evilsuno.ai matched), there was no protocol check, and
+// redirects were followed unchecked to any host.
 const REQUEST_TIMEOUT_MS = 25_000;
-
-function isAllowedHost(url) {
-  return ALLOW.some((rule) => rule.test(url.hostname));
-}
+const MAX_CONTENT_LENGTH = 10 * 1024 * 1024; // finite files (songs)
+const MAX_STREAM_BYTES = 256 * 1024 * 1024; // live streams: ~4.4h at 128kbps
 
 module.exports = async (req, res) => {
   if (!['GET', 'HEAD'].includes(req.method)) {
     res.statusCode = 405;
     res.setHeader('Allow', 'GET, HEAD');
     res.end('Method Not Allowed');
+    return;
+  }
+
+  if (rateLimited(`proxy-audio:${clientIp(req)}`, 300, 10 * 60 * 1000)) {
+    res.statusCode = 429;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: 'Too many requests' }));
     return;
   }
 
@@ -78,10 +43,10 @@ module.exports = async (req, res) => {
     return;
   }
 
-  if (!isAllowedHost(url)) {
-    res.statusCode = 403;
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    res.statusCode = 400;
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ error: 'Host not allowed' }));
+    res.end(JSON.stringify({ error: 'Invalid protocol' }));
     return;
   }
 
@@ -96,15 +61,15 @@ module.exports = async (req, res) => {
   const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
 
   try {
-    let upstream = await fetch(url.toString(), {
+    let upstream = await fetchGuarded(url, {
       method,
       headers,
       signal: controller.signal,
+      allowSuffixes: AUDIO_ALLOW_SUFFIXES,
     });
 
     if (!upstream.ok && method === 'HEAD') {
-      // Some hosts reject HEAD requests; retry with GET so health checks still work.
-      upstream = await fetch(url.toString(), { headers, signal: controller.signal });
+      upstream = await fetchGuarded(url, { headers, signal: controller.signal, allowSuffixes: AUDIO_ALLOW_SUFFIXES });
     }
 
     if (!upstream.ok && upstream.status !== 206) {
@@ -119,10 +84,20 @@ module.exports = async (req, res) => {
     const contentLength = upstream.headers.get('content-length');
     const isLiveStream = !contentLength && !contentRange;
 
+    if (contentLength && Number(contentLength) > MAX_CONTENT_LENGTH && !contentRange && req.method !== 'HEAD') {
+      res.statusCode = 413;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'Response too large' }));
+      return;
+    }
+
     res.statusCode = upstream.status;
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', isLiveStream ? 'no-store' : 'public, max-age=3600');
     res.setHeader('Accept-Ranges', 'bytes');
+    // Upstream URL is no longer echoed: resolved URLs can carry signed
+    // stream tokens that should not be reflected to any caller.
+    res.setHeader('X-Proxy-Status', String(upstream.status));
     if (contentRange) res.setHeader('Content-Range', contentRange);
     if (contentLength) res.setHeader('Content-Length', contentLength);
 
@@ -130,20 +105,30 @@ module.exports = async (req, res) => {
       res.end();
     } else if (upstream.body && typeof upstream.body.getReader === 'function') {
       const nodeStream = Readable.fromWeb(upstream.body);
-      nodeStream.pipe(res);
+      pipeWithCap(nodeStream, res, isLiveStream ? MAX_STREAM_BYTES : MAX_CONTENT_LENGTH);
     } else {
       const buffer = Buffer.from(await upstream.arrayBuffer());
+      if (buffer.length > MAX_CONTENT_LENGTH) {
+        res.statusCode = 413;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Response too large' }));
+        return;
+      }
       res.end(buffer);
     }
   } catch (error) {
-    if (error.name === 'AbortError') {
+    if (error.statusCode === 403) {
+      res.statusCode = 403;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'Blocked host' }));
+    } else if (error.name === 'AbortError') {
       res.statusCode = 504;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ error: 'Proxy timeout' }));
     } else {
       res.statusCode = 502;
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: 'Proxy failure', detail: error.message }));
+      res.end(JSON.stringify({ error: 'Proxy failure' }));
     }
   } finally {
     clearTimeout(timer);

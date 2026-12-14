@@ -8,6 +8,17 @@ if (!window.__ariyoAudioElement) {
 }
 const DEBUG_AUDIO = new URLSearchParams(window.location.search).get('debug') === '1';
 
+// Escape untrusted text (lyric lines, stream metadata/URLs) before it
+// goes into innerHTML.
+const escapeHtml = (value) =>
+  String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[c]));
+
 const AUDIO_PERSISTENCE_STORAGE_KEY = 'ariyoAudioPersistenceState';
 const createAudioPersistenceController = () => {
   const storage = typeof window !== 'undefined' ? window.localStorage : null;
@@ -3182,7 +3193,7 @@ function loadLyrics(url) {
         try {
           const parser = new Lyric(text);
           lyricLines = parser.lines || [];
-          lyricsContainer.innerHTML = lyricLines.map((l) => `<p>${l.txt}</p>`).join('');
+          lyricsContainer.innerHTML = lyricLines.map((l) => `<p>${escapeHtml(l.txt)}</p>`).join('');
         } catch (e) {
           console.error('Lyric parse error:', e);
         }
@@ -3853,12 +3864,12 @@ function updateRadioDebugPanel() {
   streamProbeDetails.forEach((detail) => {
     const row = document.createElement('tr');
     row.innerHTML = `
-      <td>${detail.name || 'Unknown'}</td>
-      <td>${detail.status}</td>
-      <td>${detail.via || '-'}</td>
+      <td>${escapeHtml(detail.name || 'Unknown')}</td>
+      <td>${escapeHtml(detail.status)}</td>
+      <td>${escapeHtml(detail.via || '-')}</td>
       <td>${detail.timingMs ? `${Math.round(detail.timingMs)}ms` : '-'}</td>
-      <td class="debug-url">${detail.resolvedUrl || detail.url || '-'}</td>
-      <td>${detail.errorType || '-'}</td>
+      <td class="debug-url">${escapeHtml(detail.resolvedUrl || detail.url || '-')}</td>
+      <td>${escapeHtml(detail.errorType || '-')}</td>
     `;
     list.appendChild(row);
   });
